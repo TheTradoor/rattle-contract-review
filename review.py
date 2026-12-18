@@ -5,46 +5,10 @@ import difflib
 import json
 import os
 import posixpath
-import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import PurePosixPath
-
-
-# Leave literal contents opaque so a brace inside a string can't end a clause.
-TOKEN = re.compile(r"""(?P<space>\s+)|(?P<line>//[^\n]*)|(?P<block>/\*)|
-    (?P<raw>(?:br|r)(?P<hashes>\#*)")|(?P<string>b?"(?:\\[\s\S]|[^"\\])*")|
-    (?P<char>b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])')|
-    (?P<word>\w+)|(?P<other>.)""", re.VERBOSE | re.DOTALL)
-COMMENT = re.compile(r"/\*|\*/")
-
-
-def tokens(source):
-    pos = 0
-    while pos < len(source):
-        token = TOKEN.match(source, pos)
-        kind, end = token.lastgroup, token.end()
-        if kind == "block":
-            depth = 1
-            for mark in COMMENT.finditer(source, end):
-                depth += 1 if mark.group() == "/*" else -1
-                if depth == 0:
-                    end = mark.end()
-                    break
-            else:
-                raise ValueError("unterminated block comment")
-        elif kind == "raw":
-            closer = '"' + token["hashes"]
-            close = source.find(closer, end)
-            if close == -1:
-                raise ValueError("unterminated raw string")
-            end = close + len(closer)
-        elif token.group() == '"':
-            raise ValueError("unterminated string")
-        if kind not in {"space", "line", "block"}:
-            yield source[pos:end], pos, end
-        pos = end
+from pathlib import Path, PurePosixPath
 
 
 @dataclass(frozen=True)
@@ -57,34 +21,36 @@ class Clause:
         return self.function, self.text
 
 
+def scanner():
+    override = os.environ.get("RATTLE_CONTRACT_SCAN")
+    directory = Path(__file__).resolve().parent
+    candidates = [Path(override)] if override else [
+        directory / "bazel-bin/contract_scan", directory / "out/contract_scan",
+    ]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+    raise ValueError("build the Rattle scanner first (see README), or set RATTLE_CONTRACT_SCAN")
+
+
 def clauses(source):
-    items = list(tokens(source))
-    newlines = [m.start() for m in re.finditer("\n", source)]
+    data = source.encode("utf-8")
+    run = subprocess.run([scanner()], input=data, capture_output=True)
+    if run.returncode:
+        detail = run.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(detail or f"Rattle scanner exited with {run.returncode}")
     found = []
-    function = "?"
-    i = 0
-    while i < len(items):
-        word, start, _ = items[i]
-        i += 1
-        if word == "fn" and i < len(items):
-            function = items[i][0]
-        if word not in {"ensures", "requires", "always"}:
-            continue
-        brace = i
-        if brace < len(items) and items[brace][0].isidentifier():
-            brace += 1
-        if brace == len(items) or items[brace][0] != "{":
-            continue
-        depth = 1
-        i = brace + 1
-        while i < len(items) and depth:
-            symbol = items[i][0]
-            depth += (symbol == "{") - (symbol == "}")
-            i += 1
-        line = bisect.bisect_left(newlines, start) + 1
-        if depth:
-            raise ValueError(f"unterminated {word} at line {line}")
-        found.append(Clause(function, source[start:items[i-1][2]], line))
+    newlines = [i for i, byte in enumerate(data) if byte == 10]
+    for row in run.stdout.splitlines():
+        try:
+            name, size, start, end = map(int, row.split())
+            if not (0 <= name <= name + size <= start < end <= len(data)) or (size == 0 and name != 0):
+                raise ValueError("invalid span")
+            owner = data[name:name + size].decode("utf-8") if size else "<file>"
+            clause = data[start:end].decode("utf-8")
+        except ValueError as exc:
+            raise ValueError(f"invalid range from Rattle scanner: {row!r}") from exc
+        found.append(Clause(owner, clause, bisect.bisect_left(newlines, start) + 1))
     return found
 
 

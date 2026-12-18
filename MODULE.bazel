@@ -1,0 +1,4 @@
+module(name = "rattle_contract_review")
+
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "../rattle/rattle")

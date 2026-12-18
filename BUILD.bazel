@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "contract_scan",
+    root = "scan.rt",
+    srcs = ["scan.rt"],
+    logic = "@rattle//compiler:front_logic",
+    deps = ["@rattle//compiler/syntax", "@rattle//library/std"],
+)

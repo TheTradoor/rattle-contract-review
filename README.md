@@ -2,11 +2,24 @@
 
 A file in Rattle's zlib example promises that refilling a bit reader leaves at least 56 bits available. That file is a Git symlink. Edit the promise in the file it points to and a diff scoped to the example comes back empty.
 
-This little Python tool reads both revisions from Git, follows tracked source-file links and prints the actual clause that moved, appeared or disappeared. It also shows spec and lemma edits alongside the changed file list. It grew out of a question from LakBud about what a human should read when reviewing a Rattle change. [Upstream discussion](https://github.com/anthropics/rattle/issues/24)
+The contract scanner is written in Rattle. Feed [scan.rt](scan.rt) a source file on stdin and the compiled program uses Rattle’s own parser to find each contract and its enclosing function. A Python CLI takes care of Git history, follows tracked file links and prints the exact clauses added or removed. The project grew out of LakBud’s question about what a human should read when reviewing a Rattle change. [Upstream discussion](https://github.com/anthropics/rattle/issues/24)
+
+## Build the Rattle scanner
+
+Use an x86-64 Linux machine with AVX2, Git, Bash and Python 3.10+. Place the upstream checkout next to this repo at `../rattle`. The tested revision is `3237c1496bb7566637d2bacf51c67d8c984d4e56`. For the fast build, first install or bootstrap its compiler at `../rattle/rattle/build/rattle` following the [upstream build guide](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#readme).
+
+```sh
+bash build-native.sh ../rattle
+printf 'fn refill() ensures* { ready } {}\n' | out/contract_scan
+```
+
+The four numbers are the function name’s byte offset and length, then the clause’s start and exclusive end. The scanner parses function bodies separately so a closure’s contract survives even when the file-level parser leaves that body as text. If a body fails to parse, the command exits with an error before printing any rows.
+
+The fast build uses upstream’s `--unproved` mode. To request the upstream proof-checking build, run `bazel build //:contract_scan` with the Bazel version in `.bazelversion`. The CLI uses `bazel-bin/contract_scan` when present and otherwise uses `out/contract_scan`. Set `RATTLE_CONTRACT_SCAN` to select a binary explicitly.
 
 ## Try the 56-bit example
 
-You'll need Git and Python 3.10+ on Linux or macOS. From this repository, with a local checkout of Rattle at `../rattle`, run:
+From this repository, run:
 
 ```sh
 python3 replay.py ../rattle
@@ -36,9 +49,9 @@ python3 review.py --repo ../rattle diff BASE HEAD rattle/examples/zlib
 python3 -m unittest -v
 ```
 
-Replace `BASE` and `HEAD` with two revisions available in your checkout. The last argument is a literal repository-relative path. Use a single file to narrow the output. The tool reads committed blobs even if your working tree has local edits. There's no compiler bootstrap or package install.
+Replace `BASE` and `HEAD` with two revisions available in your checkout. The last argument is a literal repository-relative path. Use a single file to narrow the output. The tool reads committed blobs even if your working tree has local edits.
 
-- **Map** lists tracked paths in the selected scope and prints explicit `requires`, `ensures` and `always` blocks in Rattle source. Line numbers refer to the resolved source. The nearest preceding `fn` name is a navigation hint.
+- **Map** lists tracked paths in the selected scope and prints explicit `requires`, `ensures` and `always` blocks in Rattle source. Line numbers refer to the resolved source. Starred clauses such as `ensures*` keep their spelling. The function label comes from the enclosing syntax node. A closure inside a named function uses that function’s label.
 - **Diff** shows removed and added clause text with old and new line numbers. It also prints full text diffs for AnTT files under `specs/` and `lemmas/`. It lists other changed paths, including proof, implementation and build files. Renames appear as an addition and a deletion.
 - **Links** to source files resolve inside each commit, including chains of file links. A changed target shows up under the alias. A missing target, a cycle, a link outside the repository or a path through a directory symlink stops the scan with an error.
 

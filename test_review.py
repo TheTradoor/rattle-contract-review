@@ -23,12 +23,37 @@ fn thing<'a>() requires { ok } always io { Own io.log }
         self.assertTrue(got[-1].text.endswith('"## }'))
 
     def test_unclosed_clause(self):
-        with self.assertRaisesRegex(ValueError, "unterminated ensures"):
+        with self.assertRaisesRegex(ValueError, "Rattle item syntax error"):
             review.clauses("fn f() ensures { record { field }")
 
     def test_repeated_function_names(self):
         src = "impl A { fn run() ensures { a } {} } impl B { fn run() ensures { b } {} }"
         self.assertEqual(len(review.clauses(src)), 2)
+
+    def test_starred_contracts_keep_the_original_spelling(self):
+        src = "fn copy() requires* space { owns } ensures* { owns } {}"
+        self.assertEqual([c.text for c in review.clauses(src)],
+                         ["requires* space { owns }", "ensures* { owns }"])
+
+    def test_closure_and_nested_function_keep_their_owner(self):
+        src = """// π uses two bytes
+fn outer() ensures { a } {
+    fn inner() ensures { b } {}
+    let x = || ensures { c } { 7 };
+}
+"""
+        self.assertEqual([(c.function, c.line, c.text) for c in review.clauses(src)], [
+            ("outer", 2, "ensures { a }"), ("inner", 3, "ensures { b }"),
+            ("outer", 4, "ensures { c }"),
+        ])
+
+    def test_macro_token_tree_is_not_a_declaration(self):
+        src = "macro_rules! emit { () => { fn fake() ensures { nope } {} }; }"
+        self.assertEqual(review.clauses(src), [])
+
+    def test_body_parse_failure_is_visible(self):
+        with self.assertRaisesRegex(ValueError, "Rattle body or span error"):
+            review.clauses("fn ok() ensures { yes } {} fn bad() { let = ; }")
 
 
 class GitTests(unittest.TestCase):

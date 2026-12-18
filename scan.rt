@@ -1,0 +1,101 @@
+// Index explicit contracts in one UTF-8 Rattle file. All reported offsets are bytes.
+#![targets("x86_64-linux")]
+
+use std::io;
+use syntax::{AnyNode, Form, parse_body, parse_file};
+
+/// Translate a parser span into an exclusive end offset without overflowing a u32.
+#[total]
+fn span_end(start: u32, len: u32) -> u64
+    ensures { result ≡ start + len }
+{
+    start as u64 + len as u64
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    owner: u64,
+    owner_len: u32,
+    start: u64,
+    end: u64,
+}
+
+fn scan_tree(root: AnyNode<'_>, text: &str, base: u64, owner: (u64, u32), rows: &mut Vec<Row>)
+    -> Result<(), u64>
+{
+    let mut todo = vec![(root, owner)];
+    while let Some((node, mut owner)) = todo.pop() {
+        let children = node.children();
+        // A block stores local declarations as item text, just as a file stores bodies.
+        if node.form() == Form::ItemStatement {
+            let span = node.span();
+            let fragment = text.get(span.start() as usize..span_end(span.start(), span.len()) as usize).ok_or(base)?;
+            let offset = base.checked_add(span.start() as u64).ok_or(base)?;
+            let local = parse_file(fragment);
+            if let Some((at, _)) = local.errors().first() {
+                return Err(offset.saturating_add(at.start() as u64));
+            }
+            scan_tree(local.root(), fragment, offset, owner, rows)?;
+            continue;
+        }
+        if node.form() == Form::Function {
+            // The upstream Function view stores the ABI first, then the identifier.
+            if let Some(ident) = children.get(1) {
+                let name = ident.span();
+                owner = (base.checked_add(name.start() as u64).ok_or(base)?, name.len());
+            }
+        }
+        if node.form() == Form::Clause {
+            let keyword = children.get(0).ok_or(base)?.span();
+            let word = text.get(keyword.start() as usize..span_end(keyword.start(), keyword.len()) as usize);
+            if matches!(word, Some("ensures") | Some("requires") | Some("always")) {
+                let span = node.span();
+                rows.push(Row {
+                    owner: owner.0,
+                    owner_len: owner.1,
+                    start: base.checked_add(span.start() as u64).ok_or(base)?,
+                    end: base.checked_add(span_end(span.start(), span.len())).ok_or(base)?,
+                });
+            }
+            continue;
+        }
+        // The item parser keeps a function body as source text. Parsing that text is
+        // what exposes contracts on closures and on functions declared inside a body.
+        if let Some(body) = node.function_body() {
+            let offset = base.checked_add(body.span().start() as u64).ok_or(base)?;
+            match parse_body(body.as_str()) {
+                Ok(parsed) => scan_tree(parsed.root(), body.as_str(), offset, owner, rows)?,
+                Err((at, _)) => return Err(offset.saturating_add(at.start() as u64)),
+            }
+        }
+        for i in (0..children.len()).rev() {
+            if let Some(child) = children.get(i) {
+                todo.push((child, owner));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let Ok(text) = io::read_to_string(io::stdin()) else {
+        eprintln!("expected UTF-8 Rattle source on stdin");
+        return 2;
+    };
+    let file = parse_file(&text);
+    if let Some((span, _)) = file.errors().first() {
+        eprintln!("Rattle item syntax error at byte {}", span.start());
+        return 2;
+    }
+    let mut rows = Vec::new();
+    if let Err(at) = scan_tree(file.root(), &text, 0, (0, 0), &mut rows) {
+        eprintln!("Rattle body or span error at byte {at}");
+        return 2;
+    }
+    rows.sort_unstable_by_key(|row| row.start);
+    for row in &rows {
+        println!("{} {} {} {}", row.owner, row.owner_len, row.start, row.end);
+    }
+    0
+}
